@@ -68,16 +68,36 @@ def test_malformed_input_fails(tmp_path,payload):
 
 def test_default_settings_and_config_override(tmp_path):
     config = tmp_path/"config.json"
-    config.write_text(json.dumps({"tolerance":.7,"target":"shell"}))
+    config.write_text(json.dumps({"tolerance":.7,"target":"shell","post_pass_budget":.02}))
     args = workflow.parse_args(["part.stl","--output",str(tmp_path/"out")])
     assert args.tolerance == .5 and args.target == "solid" and args.validation_samples == 0
+    assert args.post_pass_budget is None
     args = workflow.parse_args(["part.stl","--output",str(tmp_path/"out"),"--config",str(config),"--tolerance",".2"])
     assert args.tolerance == .2 and args.target == "shell"
+    assert args.post_pass_budget == .02
+    args = workflow.parse_args(["part.stl", "--output", str(tmp_path/"out"), "--config", str(config),
+                                "--post-pass-budget", "0"])
+    assert args.post_pass_budget == 0
+
+
+@pytest.mark.parametrize("budget", ["-0.01", "inf", "nan"])
+def test_post_pass_budget_must_be_finite_and_non_negative(tmp_path, budget):
+    with pytest.raises(SystemExit, match="2"):
+        workflow.parse_args(["part.stl", "--output", str(tmp_path/"out"), "--post-pass-budget", budget])
+
+
+def test_surface_distance_uses_triangle_interiors_and_edges():
+    offset = np.array([430.125, -800.25, 9.5])
+    vertices = np.array([[0, 0, 0], [2, 0, 0], [0, 2, 0], [2, 2, 0], [1, 0, 3]])
+    mesh = trimesh.Trimesh(vertices + offset, [[0, 1, 2], [1, 3, 2], [0, 4, 1]], process=False)
+    points = np.array([[.5, .5, .125], [1, .125, 2], [2, 2, 0], [3, 3, -1], [.25, 1.75, 0]]) + offset
+    _, expected, _ = trimesh.proximity.closest_point_naive(mesh, points)
+    np.testing.assert_allclose(workflow.distances(mesh, points), expected, atol=1e-12, rtol=0)
 
 
 def test_box_is_concise_closed_solid_after_step_readback(tmp_path):
     path = stl(tmp_path,trimesh.creation.box([20,30,10]))
-    code, output, report = execute(tmp_path,path)
+    code, output, report = execute(tmp_path, path, "--post-pass-budget", "0")
     assert code == 0, report
     assert report["method"] == "analytic_box"
     assert report["topology"]["faces"] == 6
@@ -85,6 +105,7 @@ def test_box_is_concise_closed_solid_after_step_readback(tmp_path):
     assert report["topology"]["free_edges"] == 0
     assert report["self_interference"]["passed"]
     assert cq.importers.importStep(str(output/"model.step")).val().isValid()
+    assert report["post_pass"]["max_added_deviation_mm"] == 0
     assert report["post_pass"]["selected"] is None
     assert len(report["post_pass"]["passes"]) == 5
 
@@ -162,8 +183,10 @@ def test_post_pass_fits_one_oblique_plane_through_noisy_triangles(tmp_path):
     assert len(face.outerWire().Edges()) == 4
     assert report["step_roundtrip"]["quality"]["sampled_max_mm"] < .02
 
-    code, _, tight = execute(tmp_path, path, *options, "--tolerance", ".03")
+    code, _, tight = execute(tmp_path, path, *options, "--post-pass-budget", ".003")
     assert code == 0, tight
+    assert tight["post_pass"]["max_added_deviation_mm"] == .003
+    assert len(tight["post_pass"]["passes"]) == 5
     assert tight["post_pass"]["selected"] is None
     assert tight["topology"]["faces"] == 4
 

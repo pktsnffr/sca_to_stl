@@ -353,7 +353,18 @@ def profile_wire(loop, vector, epsilon, curved, merge_budget=0.):
     return cq.Wire.assembleEdges(edges)
 
 
-def make_section_solid(mesh, axis, epsilon, *, curved, merge_budget=0.):
+def slice_section_bands(mesh, axis, epsilon):
+    """Slice the mesh once so different merge budgets use identical profiles."""
+    bands = []
+    for lo, hi, slope in section_bands(mesh, axis, min(.005, epsilon / 3)):
+        fractions = (.2, .5, .8) if slope else (.5,)
+        profiles = [section_loops(mesh, axis, lo + fraction * (hi - lo), epsilon / 15)
+                    for fraction in fractions]
+        bands.append((lo, hi, slope, profiles))
+    return bands
+
+
+def make_section_solid(mesh, axis, epsilon, *, curved, merge_budget=0., sliced_bands=None):
     """Extrude nested cross-section loops and join slabs at their shared levels."""
     import cadquery as cq
     from matplotlib.path import Path
@@ -367,10 +378,9 @@ def make_section_solid(mesh, axis, epsilon, *, curved, merge_budget=0.):
         position[(axis + 2) % 3] = point[1]
         return cq.Vector(*position)
 
-    for lo, hi, slope in section_bands(mesh, axis, min(.005, epsilon / 3)):
-        fractions = (.2, .5, .8) if slope else (.5,)
-        profiles = [section_loops(mesh, axis, lo + fraction * (hi - lo), epsilon / 15)
-                    for fraction in fractions]
+    if sliced_bands is None:
+        sliced_bands = slice_section_bands(mesh, axis, epsilon)
+    for lo, hi, slope, profiles in sliced_bands:
         if slope:
             if not curved or any(len(loops) != 1 for loops in profiles):
                 raise ValueError("Sloping section is not a circular taper.")
