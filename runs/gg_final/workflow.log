@@ -1,0 +1,4 @@
+STL -> scan.npz: 24340 vertices, 48672 triangles (binary)
+Exterior union: 3 input shells joined into one body
+Planar region fit: 2737 faces, sampled deviation 0.063834 mm
+SUCCESS; report: /workspace/stl_to_step/runs/gg_final/report.json
