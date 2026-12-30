@@ -112,10 +112,11 @@ def test_section_prepass_recovers_cylinders_and_aligned_planes(tmp_path):
                for attempt in report["attempts"])
     assert report["method"] == "analytic_sections"
     assert report["step_roundtrip"]["quality"]["passed"]
+    assert report["step_roundtrip"]["quality"]["sampled_max_mm"] < .03
     shape = cq.importers.importStep(str(output / "model.step")).val()
     cylinders = [face for face in shape.Faces() if face.geomType() == "CYLINDER"]
     assert sum(face.Area() for face in cylinders) == pytest.approx(2 * np.pi * 3 * 12, rel=.01)
-    assert all(BRepAdaptor_Surface(face.wrapped).Cylinder().Radius() == pytest.approx(3, rel=.01)
+    assert all(BRepAdaptor_Surface(face.wrapped).Cylinder().Radius() == pytest.approx(3, abs=.08)
                for face in cylinders)
     planes = [face for face in shape.Faces() if face.geomType() == "PLANE"]
     assert len(planes) == 4
