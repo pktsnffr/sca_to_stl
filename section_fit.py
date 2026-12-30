@@ -289,10 +289,49 @@ def snap_junctions(points, spans, epsilon):
     return np.r_[adjusted, adjusted[:1]]
 
 
-def profile_wire(loop, vector, epsilon, curved):
+def merge_profile_spans(points, spans, budget, curved):
+    """Refit adjacent spans against all their original section samples."""
+    def join(left, right):
+        if left[1] != right[1]:
+            return None
+        samples = np.concatenate((left[0][:-1], right[0]))
+        if not left[1]:
+            return (samples, False) if line_fits(samples, budget / 2) else None
+        fit = arc_fit(samples, budget) if curved else None
+        if fit is not None:
+            _, radius, _, sweep = fit
+            if abs(sweep) >= .12 and radius * (1 - math.cos(sweep / 2)) > budget / 2:
+                return samples, True
+        return None
+
+    runs = []
+    for span in spans:
+        run = (points[span.start:span.end + 1], span.circular)
+        while runs:
+            joined = join(runs[-1], run)
+            if joined is None:
+                break
+            runs.pop()
+            run = joined
+        runs.append(run)
+    while len(runs) > 2:
+        joined = join(runs[-1], runs[0])
+        if joined is None:
+            break
+        runs[0] = joined
+        runs.pop()
+    ends = np.cumsum([len(samples) - 1 for samples, _ in runs])
+    merged_points = np.concatenate([samples[:-1] for samples, _ in runs] + [runs[-1][0][-1:]])
+    return merged_points, [Span(start, end, circular)
+                           for start, end, (_, circular) in zip(np.r_[0, ends[:-1]], ends, runs)]
+
+
+def profile_wire(loop, vector, epsilon, curved, merge_budget=0.):
     import cadquery as cq
 
     points, spans = profile_spans(loop, epsilon, curved)
+    if merge_budget:
+        points, spans = merge_profile_spans(points, spans, merge_budget, curved)
     adjusted = snap_junctions(points, spans, epsilon)
     edges = []
     for span in spans:
@@ -300,7 +339,7 @@ def profile_wire(loop, vector, epsilon, curved):
         if span.circular:
             samples = points[span.start:span.end + 1].copy()
             samples[[0, -1]] = adjusted[[span.start, span.end]]
-            fit = arc_fit(samples, 2 * epsilon, refine=True)
+            fit = arc_fit(samples, max(2 * epsilon, merge_budget), refine=True)
             if fit is not None:
                 center, radius, angle, sweep = fit
                 middle = angle + sweep / 2
@@ -314,7 +353,7 @@ def profile_wire(loop, vector, epsilon, curved):
     return cq.Wire.assembleEdges(edges)
 
 
-def make_section_solid(mesh, axis, epsilon, *, curved):
+def make_section_solid(mesh, axis, epsilon, *, curved, merge_budget=0.):
     """Extrude nested cross-section loops and join slabs at their shared levels."""
     import cadquery as cq
     from matplotlib.path import Path
@@ -361,7 +400,7 @@ def make_section_solid(mesh, axis, epsilon, *, curved):
                 center, radius = circle
                 wires.append(cq.Wire.makeCircle(radius, vector(center, lo), cq.Vector(*direction)))
             else:
-                wires.append(profile_wire(loop, lambda point: vector(point, lo), epsilon, curved))
+                wires.append(profile_wire(loop, lambda point: vector(point, lo), epsilon, curved, merge_budget))
         for i, parents in enumerate(enclosed_by):
             if len(parents) % 2 == 0:
                 holes = [wires[j] for j, outer in enumerate(enclosed_by)

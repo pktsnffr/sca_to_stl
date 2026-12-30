@@ -85,6 +85,8 @@ def test_box_is_concise_closed_solid_after_step_readback(tmp_path):
     assert report["topology"]["free_edges"] == 0
     assert report["self_interference"]["passed"]
     assert cq.importers.importStep(str(output/"model.step")).val().isValid()
+    assert report["post_pass"]["selected"] is None
+    assert len(report["post_pass"]["passes"]) == 5
 
 
 def test_sphere_becomes_one_analytic_face(tmp_path):
@@ -113,8 +115,12 @@ def test_section_prepass_recovers_cylinders_and_aligned_planes(tmp_path):
     assert report["method"] == "analytic_sections"
     assert report["step_roundtrip"]["quality"]["passed"]
     assert report["step_roundtrip"]["quality"]["sampled_max_mm"] < .03
+    assert report["post_pass"]["baseline_faces"] == 7
+    assert report["post_pass"]["selected"]["method"] == "fit_sections"
+    assert report["post_pass"]["selected"]["faces"] == 6
     shape = cq.importers.importStep(str(output / "model.step")).val()
     cylinders = [face for face in shape.Faces() if face.geomType() == "CYLINDER"]
+    assert len(cylinders) == 2
     assert sum(face.Area() for face in cylinders) == pytest.approx(2 * np.pi * 3 * 12, rel=.01)
     assert all(BRepAdaptor_Surface(face.wrapped).Cylinder().Radius() == pytest.approx(3, abs=.08)
                for face in cylinders)
@@ -135,6 +141,31 @@ def test_planar_shell_snaps_only_supported_axis_planes(tmp_path):
     slopes = sorted(abs(face.normalAt().x) for face in shape.Faces())
     assert slopes[0] == pytest.approx(0, abs=1e-10)
     assert slopes[1] > .2
+
+
+def test_post_pass_fits_one_oblique_plane_through_noisy_triangles(tmp_path):
+    vertices = [[0, 0, 0], [10, 0, 5], [10, 10, 5], [0, 10, 0], [5, 5, 2.52]]
+    triangles = [[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]]
+    mesh = trimesh.Trimesh(vertices, triangles, process=False)
+    path = stl(tmp_path, mesh)
+    options = ("--surface", "planar", "--target", "shell")
+    code, output, report = execute(tmp_path, path, *options)
+    assert code == 0, report
+    post = report["post_pass"]
+    assert [step["phase"] for step in post["passes"]] == ["fit"] * 3 + ["refine"] * 2
+    assert len({step["fit_budget_mm"] for step in post["passes"]}) == 5
+    assert post["baseline_faces"] == 4
+    assert post["selected"]["faces"] == 1
+    shape = cq.importers.importStep(str(output / "model.step")).val()
+    face, = shape.Faces()
+    assert face.geomType() == "PLANE"
+    assert len(face.outerWire().Edges()) == 4
+    assert report["step_roundtrip"]["quality"]["sampled_max_mm"] < .02
+
+    code, _, tight = execute(tmp_path, path, *options, "--tolerance", ".03")
+    assert code == 0, tight
+    assert tight["post_pass"]["selected"] is None
+    assert tight["topology"]["faces"] == 4
 
 
 def test_open_surface_refuses_invented_solid_and_supports_shell(tmp_path):

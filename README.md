@@ -50,11 +50,19 @@ replace known outputs.
    to snap supported near-axis faces to planes measured on the original mesh
    before sewing. The accepted intermediate mesh is in `coarse.npz` when this
    step uses mesh simplification.
-5. Compare the reconstructed surface to the cleanup reference in both
+5. After reconstruction, try three increasingly permissive surface fits and
+   two refinements around the best fit. The post-pass can merge adjacent CAD
+   faces, refit near-coplanar triangles to a shared plane, and refit adjacent
+   line or circular spans in axial sections. It checks the lowest face-count
+   proposals first and uses sampled deviation to break ties. An accepted
+   model must pass all validation and can add at most 10% of the requested
+   tolerance in sampled deviation, capped at 0.05 mm. If the post-pass finds
+   no qualifying reduction, the original reconstruction is exported.
+6. Compare the reconstructed surface to the cleanup reference in both
    directions. The default check includes all vertices and triangle centres
    plus deterministic area-weighted samples. Require the sampled maximum plus
    twice the nominal CAD tessellation deflection to fit within the tolerance.
-6. Verify CAD topology and self-interference. Reimport the STEP and repeat
+7. Verify CAD topology and self-interference. Reimport the STEP and repeat
    topology, self-interference, and bidirectional deviation checks using
    different interior samples. Publish `model.step` and `model.brep` after the
    checks pass. Optional `preview.png` shows the reference and exported STEP
@@ -65,7 +73,9 @@ can approximate rounded regions with many faces. Curved patch joins may have
 a tangent discontinuity. Open, noisy, or complex inputs can fail, and a
 sampled deviation measures the compared points rather than certifying a
 continuous maximum. See `report.json` for the chosen representation, checks,
-sample counts and failure diagnostics. Exit codes are `0` for success, `2` for
+sample counts and failure diagnostics. `post_pass` records all five passes, the
+original face count and deviation, and the selected fit when a reduction was
+accepted. Exit codes are `0` for success, `2` for
 an input or acceptance failure, and `3` for an unexpected error.
 
 ## Packaged example

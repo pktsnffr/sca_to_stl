@@ -340,12 +340,13 @@ def tessellated(shape, deflection):
     return mesh
 
 
-def deviation_report(shape, source, args, *, readback=False):
+def deviation_report(shape, source, args, *, readback=False, sample_limit=None):
     deflection = min(args.tolerance * .05, .015 if readback else .025)
     target = tessellated(shape, deflection)
     source_seed, model_seed = (101, 103) if readback else (41, 51)
-    a = distances(target, sample_mesh(source, args.validation_samples, source_seed))
-    b = distances(source, sample_mesh(target, args.validation_samples, model_seed))
+    limit = args.validation_samples if sample_limit is None else sample_limit
+    a = distances(target, sample_mesh(source, limit, source_seed))
+    b = distances(source, sample_mesh(target, limit, model_seed))
     worst = max(float(a.max()), float(b.max()))
     return {"scan_to_model": stats(a), "model_to_scan": stats(b),
             "sampled_max_mm": worst, "tessellation_deflection_mm": deflection,
@@ -644,7 +645,7 @@ def solid_boundary_euler(shape):
     return len(shape.Vertices()) - edges + faces
 
 
-def export_verified(shape, reference, args, *, expected_euler=None):
+def export_verified(shape, reference, args, *, expected_euler=None, error_limit=None, face_limit=None):
     import cadquery as cq
     from OCP.Interface import Interface_Static
     from OCP.STEPControl import STEPControl_Writer, STEPControl_Reader, STEPControl_AsIs
@@ -664,7 +665,9 @@ def export_verified(shape, reference, args, *, expected_euler=None):
     if not topo["passed"]:
         raise ReconstructionError(f"STEP readback has invalid topology: {topo}")
     if expected_euler is not None and solid_boundary_euler(back) != expected_euler:
-        raise ReconstructionError("STEP readback changed the section solid's boundary topology.")
+        raise ReconstructionError("STEP readback changed the boundary topology.")
+    if face_limit is not None and topo["faces"] > face_limit:
+        raise ReconstructionError("STEP readback did not preserve the face reduction.")
     # Compare readback to native CAD, independently of the source fitting check.
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
     from OCP.BRepExtrema import BRepExtrema_DistShapeShape
@@ -684,6 +687,8 @@ def export_verified(shape, reference, args, *, expected_euler=None):
     readback_quality = deviation_report(back, reference, args, readback=True)
     if not readback_quality["passed"]:
         raise ReconstructionError(f"STEP readback sampled deviation {readback_quality['sampled_max_mm']:.5g} mm exceeds the acceptance budget.")
+    if error_limit is not None and readback_quality["sampled_max_mm"] > error_limit:
+        raise ReconstructionError("STEP readback sampled deviation exceeds the post-pass accuracy limit.")
     BRepTools.Write_s(back.wrapped, str(args.output/"model.brep"))
     path.replace(args.output/"model.step")
     return topo, {"sampled_max_surface_change_mm": max_error, "points_checked": len(errors),
@@ -866,6 +871,147 @@ def save_coarse(output, mesh):
     np.savez_compressed(output / "coarse.npz", vertices=mesh.vertices, faces=mesh.faces)
 
 
+def simplify_surface_candidates(shape, reference, args, baseline, error_limit, section, passes):
+    """Screen three fits, then bisect toward a tighter fit around the best result."""
+    from io import BytesIO
+    from OCP.BRepTools import BRepTools
+    from OCP.Standard import Standard_Failure
+    from OCP.TopTools import TopTools_FormatVersion_CURRENT
+    from section_fit import make_section_solid, section_axes
+    from surface_simplify import SurfaceProposal, planar_region_mesh, unify_domains
+
+    euler = solid_boundary_euler(shape)
+    curved = args.surface != "planar"
+    mesh = None
+    if set(baseline["surface_types"]) == {"PLANE"} and baseline["faces"] > 1:
+        mesh = tessellated(shape, min(.025, args.tolerance * .05))
+    if section is None and args.target == "solid" and baseline["faces"] > 4:
+        axis = next(section_axes(reference), None)
+        if axis is not None:
+            section = (axis, min(args.tolerance * .10, .0125))
+
+    def project_planes(distance, angle):
+        flat = planar_region_mesh(mesh, distance, angle)
+        if flat is None or mesh_crossings(flat, max_pairs=1):
+            return None
+        return make_faceted_brep(flat, args)
+
+    def fit_sections(distance, _angle):
+        axis, epsilon = section
+        return make_section_solid(reference, axis, epsilon, curved=curved, merge_budget=distance)
+
+    methods = {}
+    if mesh is not None:
+        methods["fit_planes"] = project_planes
+    if section is not None:
+        methods["fit_sections"] = fit_sections
+
+    budget = min(args.tolerance * .10, .05)
+    tried = []
+    proposals = []
+    seen = set()
+    for number in range(1, 6):
+        parent = None
+        if number <= 3:
+            distance = budget * (.25, .5, 1.)[number - 1]
+        else:
+            parent = min(proposals, key=SurfaceProposal.rank) if proposals else None
+            anchor = parent.fit_budget if parent else min(tried)
+            lower = max((value for value in tried if value < anchor), default=0.)
+            distance = (lower + anchor) / 2
+        tried.append(distance)
+        angle = math.radians(.25 + 1.75 * distance / budget)
+        fit_pass = {"pass": number, "phase": "fit" if number <= 3 else "refine",
+                    "fit_budget_mm": distance, "attempts": []}
+        passes.append(fit_pass)
+        merge_source = parent.shape if parent else shape
+        if parent:
+            fit_pass["refines_pass"] = parent.pass_number
+        builds = {"merge_domains": lambda d, a: unify_domains(merge_source, d, a), **methods}
+        for method, build in builds.items():
+            attempt = {"method": method}
+            fit_pass["attempts"].append(attempt)
+            try:
+                candidate = build(distance, angle)
+                if candidate is None or len(candidate.Faces()) >= baseline["faces"]:
+                    attempt["rejected"] = "no face reduction"
+                    continue
+                with BytesIO() as stream:
+                    BRepTools.Write_s(candidate.wrapped, stream, False, False, TopTools_FormatVersion_CURRENT)
+                    signature = hashlib.sha256(stream.getbuffer()).digest()
+                if signature in seen:
+                    attempt["rejected"] = "same geometry as a previous fit"
+                    continue
+                seen.add(signature)
+                topology = topology_report(candidate, args.target)
+                attempt["faces"] = topology["faces"]
+                if (not topology["passed"] or solid_boundary_euler(candidate) != euler or
+                        topology["closed_shells"] != baseline["closed_shells"] or
+                        (args.surface == "curved" and set(topology["surface_types"]) == {"PLANE"})):
+                    attempt["rejected"] = "topology or surface mode"
+                    continue
+                screen_limit = min(args.validation_samples or 2500, 2500)
+                screen = deviation_report(candidate, reference, args, sample_limit=screen_limit)
+                sampled = screen["sampled_max_mm"]
+                attempt["screened_max_mm"] = sampled
+                if not screen["passed"] or sampled > error_limit:
+                    attempt["rejected"] = "sampled accuracy limit"
+                    continue
+                proposals.append(SurfaceProposal(candidate, topology, attempt, number, distance, sampled))
+            except (ValueError, RuntimeError, Standard_Failure) as exc:
+                attempt["rejected"] = str(exc)
+    return sorted(proposals, key=SurfaceProposal.rank)
+
+
+def export_postprocessed(shape, quality, reference, args, report, topology, checked, *, section=None,
+                         expected_euler=None):
+    """Publish a smaller qualified shape, falling back to the original on rejection."""
+    from itertools import groupby
+    from OCP.Standard import Standard_Failure
+
+    extra = min(args.tolerance * .10, .05)
+    limit = quality["sampled_max_mm"] + extra
+    post_pass = {"baseline_faces": topology["faces"], "max_added_deviation_mm": extra,
+                 "baseline_sampled_max_mm": quality["sampled_max_mm"], "passes": [], "selected": None}
+    report["post_pass"] = post_pass
+    proposals = simplify_surface_candidates(shape, reference, args, topology, limit, section, post_pass["passes"])
+    for faces, group in groupby(proposals, key=lambda item: item.topology["faces"]):
+        qualified = []
+        for proposal in group:
+            try:
+                candidate_quality = deviation_report(proposal.shape, reference, args)
+            except (ValueError, RuntimeError, Standard_Failure) as exc:
+                proposal.attempt["rejected"] = str(exc)
+                continue
+            sampled = candidate_quality["sampled_max_mm"]
+            proposal.attempt["validated_max_mm"] = sampled
+            if not candidate_quality["passed"] or sampled > limit:
+                proposal.attempt["rejected"] = "validated accuracy limit"
+                continue
+            qualified.append((sampled, candidate_quality, proposal))
+        for _, candidate_quality, proposal in sorted(qualified, key=lambda item: item[0]):
+            try:
+                candidate_check = bounded_self_check(proposal.shape, args, ".post-pass.brep")
+                if not candidate_check["passed"]:
+                    proposal.attempt["rejected"] = "candidate has self-interference"
+                    continue
+                back, roundtrip = export_verified(proposal.shape, reference, args, error_limit=limit, face_limit=faces,
+                                                  expected_euler=solid_boundary_euler(shape))
+            except (ValueError, RuntimeError, Standard_Failure) as exc:
+                proposal.attempt["rejected"] = str(exc)
+                continue
+            post_pass["selected"] = {"pass": proposal.pass_number, "method": proposal.attempt["method"],
+                                     "faces": back["faces"]}
+            LOG.info("Surface post-pass: %s to %s faces, STEP sampled deviation %.5g mm",
+                     topology["faces"], back["faces"], roundtrip["quality"]["sampled_max_mm"])
+            report.update(quality=candidate_quality, topology_before_export=proposal.topology,
+                          self_interference=candidate_check, topology=back, step_roundtrip=roundtrip)
+            return
+    back, roundtrip = export_verified(shape, reference, args, expected_euler=expected_euler)
+    report.update(quality=quality, topology_before_export=topology,
+                  self_interference=checked, topology=back, step_roundtrip=roundtrip)
+
+
 def try_section_fit(reference, args, report):
     """Try analytic profiles before simplification can tilt or facet their supports."""
     from OCP.Standard import Standard_Failure
@@ -906,15 +1052,14 @@ def try_section_fit(reference, args, report):
             if not checked["passed"]:
                 continue
             try:
-                readback_topology, roundtrip = export_verified(candidate, reference, args,
-                                                              expected_euler=expected_euler)
+                export_postprocessed(candidate, quality, reference, args, report, topology, checked,
+                                     section=(axis, epsilon), expected_euler=expected_euler)
             except ReconstructionError as exc:
                 if "seconds" in str(exc) or "self-check" in str(exc):
                     raise
                 attempt["rejected"] = str(exc)
                 continue
-            report.update(method=method, quality=quality, topology_before_export=topology,
-                          self_interference=checked, topology=readback_topology, step_roundtrip=roundtrip)
+            report["method"] = method
             return True
     return False
 
@@ -963,7 +1108,7 @@ def run(args, report):
         report["self_interference"] = bounded_self_check(shape, args)
     if not report["self_interference"]["passed"]:
         raise ReconstructionError("Reconstructed CAD has self interference; no STEP published.")
-    report["topology"], report["step_roundtrip"] = export_verified(shape, mesh, args)
+    export_postprocessed(shape, quality, mesh, args, report, topo, report["self_interference"])
     finish_run(args, report)
 
 
@@ -1038,7 +1183,7 @@ def main(argv=None):
         logging.StreamHandler(), logging.FileHandler(args.output/"workflow.log", mode="w")], force=True)
     # Overwrite is explicit. Remove only this program's previous published artifacts.
     if args.overwrite:
-        for name in ["model.step", "model.brep", ".pending.step", ".readback.brep",
+        for name in ["model.step", "model.brep", ".pending.step", ".readback.brep", ".post-pass.brep",
                      "candidate.brep", "coarse.npz", "scan.npz", "cleaned.npz", "preview.png"]:
             (args.output/name).unlink(missing_ok=True)
     start = time.monotonic()
@@ -1061,6 +1206,7 @@ def main(argv=None):
     finally:
         (args.output/".pending.step").unlink(missing_ok=True)
         (args.output/".readback.brep").unlink(missing_ok=True)
+        (args.output/".post-pass.brep").unlink(missing_ok=True)
         report["elapsed_seconds"] = round(time.monotonic()-start, 3)
         (args.output/"report.json").write_text(json.dumps(report, indent=2)+"\n")
     LOG.info("%s; report: %s", report["status"].upper(), args.output/"report.json")
