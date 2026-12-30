@@ -97,6 +97,46 @@ def test_sphere_becomes_one_analytic_face(tmp_path):
     assert report["step_roundtrip"]["sampled_max_surface_change_mm"] < 1e-5
 
 
+def test_section_prepass_recovers_cylinders_and_aligned_planes(tmp_path):
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+
+    capsule = (cq.Workplane("XY").moveTo(-5, -3).lineTo(5, -3)
+               .threePointArc((8, 0), (5, 3)).lineTo(-5, 3)
+               .threePointArc((-8, 0), (-5, -3)).close().extrude(12).val())
+    mesh = workflow.tessellated(capsule, .01)
+    # Add a small shear to emulate the loss of axis alignment in the input scan.
+    mesh.vertices[:, 1] += .0015 * mesh.vertices[:, 0] + .001 * mesh.vertices[:, 2]
+    code, output, report = execute(tmp_path, stl(tmp_path, mesh), "--tolerance", "1.5")
+    assert code == 0, report
+    assert any(attempt["method"] == "box" and attempt["quality"]["passed"]
+               for attempt in report["attempts"])
+    assert report["method"] == "analytic_sections"
+    assert report["step_roundtrip"]["quality"]["passed"]
+    assert report["step_roundtrip"]["quality"]["sampled_max_mm"] < .03
+    shape = cq.importers.importStep(str(output / "model.step")).val()
+    cylinders = [face for face in shape.Faces() if face.geomType() == "CYLINDER"]
+    assert sum(face.Area() for face in cylinders) == pytest.approx(2 * np.pi * 3 * 12, rel=.01)
+    assert all(BRepAdaptor_Surface(face.wrapped).Cylinder().Radius() == pytest.approx(3, abs=.08)
+               for face in cylinders)
+    planes = [face for face in shape.Faces() if face.geomType() == "PLANE"]
+    assert len(planes) == 4
+    assert all(np.count_nonzero(abs(np.asarray(face.normalAt().toTuple())) > 1e-9) == 1
+               for face in planes)
+
+
+def test_planar_shell_snaps_only_supported_axis_planes(tmp_path):
+    vertices = [[0, 0, 0], [4, 0, .008], [4, 4, .008], [0, 4, 0], [8, 0, 1], [8, 4, 1]]
+    mesh = trimesh.Trimesh(vertices, [[0, 1, 2], [0, 2, 3], [1, 4, 5], [1, 5, 2]], process=False)
+    code, output, report = execute(tmp_path, stl(tmp_path, mesh), "--surface", "planar", "--target", "shell")
+    assert code == 0, report
+    assert any(attempt.get("axis_planes_snapped") for attempt in report["attempts"])
+    shape = cq.importers.importStep(str(output / "model.step")).val()
+    assert len(shape.Faces()) == 2
+    slopes = sorted(abs(face.normalAt().x) for face in shape.Faces())
+    assert slopes[0] == pytest.approx(0, abs=1e-10)
+    assert slopes[1] > .2
+
+
 def test_open_surface_refuses_invented_solid_and_supports_shell(tmp_path):
     mesh = trimesh.Trimesh([[0,0,0],[10,0,0],[10,10,0],[0,10,0]],[[0,1,2],[0,2,3]],process=False)
     path = stl(tmp_path,mesh)
