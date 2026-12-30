@@ -29,6 +29,17 @@ options. A JSON file supplied with `--config` can provide defaults by option
 name using underscores. Existing run directories require `--overwrite` to
 replace known outputs.
 
+Use `--post-pass-budget MM` (JSON `post_pass_budget`) to set the maximum added
+sampled deviation the simplification can spend relative to the reconstructed
+CAD model. The default is 10% of `--tolerance`, capped at 0.05 mm. A positive
+value also sets the upper end of the three initial fit budgets. Zero keeps the
+default fit budgets and permits no increase in measured deviation. All
+candidates must still meet `--tolerance`, including after STEP readback.
+
+```sh
+python scan_to_step.py mod.stl --output runs/mod-tight --post-pass-budget 0.005
+```
+
 ## Reconstruction and checks
 
 1. Read the STL facets, index exact XYZ coordinates and convert units. Save
@@ -55,9 +66,9 @@ replace known outputs.
    faces, refit near-coplanar triangles to a shared plane, and refit adjacent
    line or circular spans in axial sections. It checks the lowest face-count
    proposals first and uses sampled deviation to break ties. An accepted
-   model must pass all validation and can add at most 10% of the requested
-   tolerance in sampled deviation, capped at 0.05 mm. If the post-pass finds
-   no qualifying reduction, the original reconstruction is exported.
+   model must pass all validation and stay within the post-pass budget. If
+   the post-pass finds no qualifying reduction, the original reconstruction
+   is exported.
 6. Compare the reconstructed surface to the cleanup reference in both
    directions. The default check includes all vertices and triangle centres
    plus deterministic area-weighted samples. Require the sampled maximum plus
@@ -74,9 +85,9 @@ a tangent discontinuity. Open, noisy, or complex inputs can fail, and a
 sampled deviation measures the compared points rather than certifying a
 continuous maximum. See `report.json` for the chosen representation, checks,
 sample counts and failure diagnostics. `post_pass` records all five passes, the
-original face count and deviation, and the selected fit when a reduction was
-accepted. Exit codes are `0` for success, `2` for
-an input or acceptance failure, and `3` for an unexpected error.
+original face count and deviation, the effective budget and accuracy limit,
+and the selected fit when a reduction was accepted. Exit codes are `0` for
+success, `2` for an input or acceptance failure, and `3` for an unexpected error.
 
 ## Packaged example
 

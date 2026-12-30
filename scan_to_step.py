@@ -263,14 +263,36 @@ def sample_mesh(mesh, limit=20000, seed=41):
 
 
 def distances(mesh, points):
-    result = []
-    for start in range(0, len(points), 512):
-        _, d, _ = trimesh.proximity.closest_point(mesh, points[start:start+512])
-        result.append(d)
-    out = np.concatenate(result) if result else np.array([])
-    if not len(out) or not np.isfinite(out).all():
+    """Measure distance to the triangle interiors with one spatial index per mesh."""
+    from vtkmodules.util.numpy_support import VTK_ID_TYPE_SIZE, numpy_to_vtk, numpy_to_vtkIdTypeArray
+    from vtkmodules.vtkCommonCore import reference, vtkPoints
+    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkGenericCell, vtkPolyData, vtkStaticCellLocator
+
+    if not len(points) or not len(mesh.faces) or not np.isfinite(points).all() or not np.isfinite(mesh.vertices).all():
         raise ReconstructionError("Surface-distance evaluation returned empty/non-finite results.")
-    return out
+    vertices = vtkPoints()
+    vertices.SetData(numpy_to_vtk(np.asarray(mesh.vertices, dtype=np.float64), deep=True))
+    faces = vtkCellArray()
+    ids = np.asarray(mesh.faces, dtype=np.int64 if VTK_ID_TYPE_SIZE == 8 else np.int32).ravel()
+    faces.SetData(3, numpy_to_vtkIdTypeArray(ids, deep=True))
+    surface = vtkPolyData()
+    surface.SetPoints(vertices)
+    surface.SetPolys(faces)
+    locator = vtkStaticCellLocator()
+    locator.SetDataSet(surface)
+    locator.BuildLocator()
+
+    closest = [0., 0., 0.]
+    cell = vtkGenericCell()
+    cell_id, sub_id, squared = reference(-1), reference(0), reference(0.)
+    out = np.empty(len(points))
+    for i, point in enumerate(points):
+        cell_id.set(-1)
+        locator.FindClosestPoint(point, closest, cell, cell_id, sub_id, squared)
+        out[i] = squared.get() if cell_id.get() >= 0 else np.nan
+    if not np.isfinite(out).all() or np.any(out < 0):
+        raise ReconstructionError("Surface-distance evaluation returned empty/non-finite results.")
+    return np.sqrt(out, out=out)
 
 
 def stats(d):
@@ -674,10 +696,14 @@ def export_verified(shape, reference, args, *, expected_euler=None, error_limit=
     from OCP.gp import gp_Pnt
     points = tessellated(shape, min(.05, args.tolerance*.1)).vertices
     ids = np.linspace(0, len(points)-1, min(500, len(points)), dtype=int)
+    distance = BRepExtrema_DistShapeShape()
+    distance.LoadS2(back.Shells()[0].wrapped)
     errors = []
     for p in points[ids]:
-        v = BRepBuilderAPI_MakeVertex(gp_Pnt(*p)).Vertex()
-        errors.append(BRepExtrema_DistShapeShape(v, back.Shells()[0].wrapped).Value())
+        distance.LoadS1(BRepBuilderAPI_MakeVertex(gp_Pnt(*p)).Vertex())
+        if not distance.Perform():
+            raise ReconstructionError("STEP readback distance to native CAD could not be measured.")
+        errors.append(distance.Value())
     max_error = float(max(errors))
     if max_error > min(.001, args.tolerance*.01):
         raise ReconstructionError(f"STEP readback moved sampled CAD points by {max_error:.6g} mm.")
@@ -871,13 +897,13 @@ def save_coarse(output, mesh):
     np.savez_compressed(output / "coarse.npz", vertices=mesh.vertices, faces=mesh.faces)
 
 
-def simplify_surface_candidates(shape, reference, args, baseline, error_limit, section, passes):
+def simplify_surface_candidates(shape, reference, args, baseline, error_limit, section, passes, *, budget):
     """Screen three fits, then bisect toward a tighter fit around the best result."""
     from io import BytesIO
     from OCP.BRepTools import BRepTools
     from OCP.Standard import Standard_Failure
     from OCP.TopTools import TopTools_FormatVersion_CURRENT
-    from section_fit import make_section_solid, section_axes
+    from section_fit import make_section_solid, section_axes, slice_section_bands
     from surface_simplify import SurfaceProposal, planar_region_mesh, unify_domains
 
     euler = solid_boundary_euler(shape)
@@ -896,9 +922,15 @@ def simplify_surface_candidates(shape, reference, args, baseline, error_limit, s
             return None
         return make_faceted_brep(flat, args)
 
+    sliced_bands = None
+
     def fit_sections(distance, _angle):
+        nonlocal sliced_bands
         axis, epsilon = section
-        return make_section_solid(reference, axis, epsilon, curved=curved, merge_budget=distance)
+        if sliced_bands is None:
+            sliced_bands = slice_section_bands(reference, axis, epsilon)
+        return make_section_solid(reference, axis, epsilon, curved=curved, merge_budget=distance,
+                                  sliced_bands=sliced_bands)
 
     methods = {}
     if mesh is not None:
@@ -906,7 +938,6 @@ def simplify_surface_candidates(shape, reference, args, baseline, error_limit, s
     if section is not None:
         methods["fit_sections"] = fit_sections
 
-    budget = min(args.tolerance * .10, .05)
     tried = []
     proposals = []
     seen = set()
@@ -920,7 +951,7 @@ def simplify_surface_candidates(shape, reference, args, baseline, error_limit, s
             lower = max((value for value in tried if value < anchor), default=0.)
             distance = (lower + anchor) / 2
         tried.append(distance)
-        angle = math.radians(.25 + 1.75 * distance / budget)
+        angle = math.radians(.25 + 1.75 * (distance / budget if budget else 0.))
         fit_pass = {"pass": number, "phase": "fit" if number <= 3 else "refine",
                     "fit_budget_mm": distance, "attempts": []}
         passes.append(fit_pass)
@@ -969,12 +1000,15 @@ def export_postprocessed(shape, quality, reference, args, report, topology, chec
     from itertools import groupby
     from OCP.Standard import Standard_Failure
 
-    extra = min(args.tolerance * .10, .05)
+    default_budget = min(args.tolerance * .10, .05)
+    extra = default_budget if args.post_pass_budget is None else args.post_pass_budget
     limit = quality["sampled_max_mm"] + extra
     post_pass = {"baseline_faces": topology["faces"], "max_added_deviation_mm": extra,
-                 "baseline_sampled_max_mm": quality["sampled_max_mm"], "passes": [], "selected": None}
+                 "baseline_sampled_max_mm": quality["sampled_max_mm"], "accuracy_limit_mm": limit,
+                 "passes": [], "selected": None}
     report["post_pass"] = post_pass
-    proposals = simplify_surface_candidates(shape, reference, args, topology, limit, section, post_pass["passes"])
+    proposals = simplify_surface_candidates(shape, reference, args, topology, limit, section,
+                                            post_pass["passes"], budget=extra or default_budget)
     for faces, group in groupby(proposals, key=lambda item: item.topology["faces"]):
         qualified = []
         for proposal in group:
@@ -1134,6 +1168,9 @@ def parse_args(argv=None):
     parser.add_argument("--units", choices=list(SCALES), default="mm", help="input units; all output is mm")
     parser.add_argument("--target", choices=["solid", "shell"], default="solid")
     parser.add_argument("--tolerance", type=float, default=.5, help="maximum accepted sampled deviation in mm")
+    parser.add_argument("--post-pass-budget", type=float, metavar="MM", default=argparse.SUPPRESS,
+                        help="maximum added sampled deviation during post-processing in mm "
+                             "(default: 10%% of --tolerance, capped at 0.05 mm)")
     parser.add_argument("--max-faces", type=int, default=4000, help="upper bound for CAD faces")
     parser.add_argument("--validation-samples", type=int, default=0, help="per-direction validation budget; 0 checks every vertex and face centre plus interior samples")
     parser.add_argument("--check-timeout", type=float, default=600., help="maximum seconds per candidate for the CAD self-interference check")
@@ -1160,6 +1197,10 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.tolerance <= 0 or not math.isfinite(args.tolerance) or args.max_faces < 4 or args.validation_samples < 0:
         parser.error("tolerance must be finite/positive, max-faces >= 4, validation-samples >= 0")
+    budget = getattr(args, "post_pass_budget", None)
+    if budget is not None and (type(budget) not in (int, float) or not 0 <= budget < math.inf):
+        parser.error("post-pass-budget must be finite and non-negative")
+    args.post_pass_budget = budget
     if not 0 < args.crease_angle <= 180 or min(args.weld, args.drop_component_below, args.max_hole_diameter) < 0:
         parser.error("crease-angle must be (0,180]; cleanup distances cannot be negative")
     if args.check_timeout <= 0 or not math.isfinite(args.check_timeout):
