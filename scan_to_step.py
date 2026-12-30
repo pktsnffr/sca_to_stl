@@ -635,7 +635,16 @@ def bounded_self_check(shape, args, filename="candidate.brep"):
     return result
 
 
-def export_verified(shape, reference, args):
+def solid_boundary_euler(shape):
+    """Count face holes and periodic seams in the CAD boundary Euler characteristic."""
+    from OCP.BRep import BRep_Tool
+
+    edges = sum(not BRep_Tool.Degenerated_s(edge.wrapped) for edge in shape.Edges())
+    faces = sum(1 - len(face.innerWires()) for face in shape.Faces())
+    return len(shape.Vertices()) - edges + faces
+
+
+def export_verified(shape, reference, args, *, expected_euler=None):
     import cadquery as cq
     from OCP.Interface import Interface_Static
     from OCP.STEPControl import STEPControl_Writer, STEPControl_Reader, STEPControl_AsIs
@@ -654,6 +663,8 @@ def export_verified(shape, reference, args):
     topo = topology_report(back, args.target)
     if not topo["passed"]:
         raise ReconstructionError(f"STEP readback has invalid topology: {topo}")
+    if expected_euler is not None and solid_boundary_euler(back) != expected_euler:
+        raise ReconstructionError("STEP readback changed the section solid's boundary topology.")
     # Compare readback to native CAD, independently of the source fitting check.
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
     from OCP.BRepExtrema import BRepExtrema_DistShapeShape
@@ -757,8 +768,6 @@ def try_curved_fit(coarse, reference, args, report):
 
 def fit_regions(reference, args, report):
     """Try generic smooth patches, then planar faces with bounded simplification."""
-    from OCP.Standard import Standard_Failure
-
     if args.surface != "planar":
         budget = min(args.max_faces, len(reference.faces))
         if args.surface == "auto":
@@ -782,6 +791,10 @@ def fit_regions(reference, args, report):
                 report["method"] = "curved_patches"
                 return fitted
     if args.surface != "curved":
+        from section_fit import axis_plane_levels, snap_mesh_planes
+
+        snap_budget = min(args.tolerance * .10, .025)
+        levels = tuple(axis_plane_levels(reference, snap_budget))
         if args.target == "solid":
             body = manifold_body(reference)
             ratios = (.5, .32, .24, .16, .12, .10, .09, .085, .08, .075, .07,
@@ -795,38 +808,48 @@ def fit_regions(reference, args, report):
                            reference.simplify_quadric_decimation(face_count=count, aggression=5))
                           for count in counts)
         for deviation, coarse in candidates:
-            attempt = {"method": "planar_regions", "coarse_triangles": len(coarse.faces),
+            details = {"method": "planar_regions", "coarse_triangles": len(coarse.faces),
                        "simplification_mm": deviation}
-            report["attempts"].append(attempt)
             if len(coarse.faces) > 2 * args.max_faces or not preserves_topology(coarse, reference, args.target):
-                attempt["rejected"] = "mesh topology or reconstruction budget"
+                report["attempts"].append(dict(details, rejected="mesh topology or reconstruction budget"))
                 continue
-            if mesh_crossings(coarse, max_pairs=1):
-                attempt["rejected"] = "crossing triangles in simplified mesh"
-                continue
-            try:
-                candidate = make_faceted_brep(coarse, args)
-                topo = topology_report(candidate, args.target)
-                attempt["faces"] = topo["faces"]
-                if not topo["passed"] or topo["faces"] > args.max_faces:
-                    attempt["rejected"] = "CAD topology or face budget"
-                    continue
-                quality = deviation_report(candidate, reference, args)
-            except (ValueError, RuntimeError, Standard_Failure) as exc:
-                attempt["rejected"] = str(exc)
-                continue
-            attempt["quality"] = quality
-            LOG.info("Planar region fit: %s faces, sampled deviation %.5g mm",
-                     topo["faces"], quality["sampled_max_mm"])
-            if not quality["passed"]:
-                continue
-            checked = bounded_self_check(candidate, args)
-            attempt["self_interference"] = checked
-            if checked["passed"]:
-                report.update(method="planar_regions", self_interference=checked)
-                save_coarse(args.output, coarse)
-                return candidate, quality
+            aligned = snap_mesh_planes(coarse, levels, snap_budget) if levels else None
+            for candidate_mesh in (aligned, coarse) if aligned is not None else (coarse,):
+                attempt = dict(details, axis_planes_snapped=candidate_mesh is aligned)
+                report["attempts"].append(attempt)
+                fitted = try_planar_mesh(candidate_mesh, reference, args, attempt)
+                if fitted is not None:
+                    report.update(method="planar_regions", self_interference=attempt["self_interference"])
+                    save_coarse(args.output, candidate_mesh)
+                    return fitted
     raise ReconstructionError("No candidate passed the topology, deviation and face-budget checks. See report.json.")
+
+
+def try_planar_mesh(coarse, reference, args, attempt):
+    from OCP.Standard import Standard_Failure
+
+    if mesh_crossings(coarse, max_pairs=1):
+        attempt["rejected"] = "crossing triangles in simplified mesh"
+        return None
+    try:
+        shape = make_faceted_brep(coarse, args)
+        topology = topology_report(shape, args.target)
+        attempt["faces"] = topology["faces"]
+        if not topology["passed"] or topology["faces"] > args.max_faces:
+            attempt["rejected"] = "CAD topology or face budget"
+            return None
+        quality = deviation_report(shape, reference, args)
+    except (ValueError, RuntimeError, Standard_Failure) as exc:
+        attempt["rejected"] = str(exc)
+        return None
+    attempt["quality"] = quality
+    LOG.info("Planar region fit: %s faces, sampled deviation %.5g mm",
+             topology["faces"], quality["sampled_max_mm"])
+    if not quality["passed"]:
+        return None
+    checked = bounded_self_check(shape, args)
+    attempt["self_interference"] = checked
+    return (shape, quality) if checked["passed"] else None
 
 
 def preserves_topology(mesh, reference, target):
@@ -841,6 +864,59 @@ def preserves_topology(mesh, reference, target):
 
 def save_coarse(output, mesh):
     np.savez_compressed(output / "coarse.npz", vertices=mesh.vertices, faces=mesh.faces)
+
+
+def try_section_fit(reference, args, report):
+    """Try analytic profiles before simplification can tilt or facet their supports."""
+    from OCP.Standard import Standard_Failure
+    from section_fit import make_section_solid, section_axes
+
+    if args.target != "solid":
+        return False
+    curved = args.surface != "planar"
+    method = "analytic_sections" if curved else "planar_sections"
+    budget = min(args.tolerance * .10, .0125)
+    expected_euler = reference.euler_number
+    for axis in section_axes(reference):
+        for epsilon in (budget, budget / 2, budget / 4):
+            attempt = {"method": method, "axis": "XYZ"[axis], "profile_fit_mm": epsilon}
+            report["attempts"].append(attempt)
+            try:
+                candidate = make_section_solid(reference, axis, epsilon, curved=curved)
+                topology = topology_report(candidate, args.target)
+                attempt["faces"] = topology["faces"]
+                if (not topology["passed"] or topology["faces"] > args.max_faces or
+                        solid_boundary_euler(candidate) != expected_euler):
+                    attempt["rejected"] = "CAD topology or face budget"
+                    continue
+                if curved and "CYLINDER" not in topology["surface_types"]:
+                    attempt["rejected"] = "no cylindrical surfaces recovered"
+                    continue
+                quality = deviation_report(candidate, reference, args)
+            except (ValueError, RuntimeError, Standard_Failure) as exc:
+                attempt["rejected"] = str(exc)
+                continue
+            attempt["quality"] = quality
+            LOG.info("Section fit along %s (profile budget %.4g mm): %s faces, sampled deviation %.5g mm",
+                     attempt["axis"], epsilon, topology["faces"], quality["sampled_max_mm"])
+            if not quality["passed"]:
+                continue
+            checked = bounded_self_check(candidate, args)
+            attempt["self_interference"] = checked
+            if not checked["passed"]:
+                continue
+            try:
+                readback_topology, roundtrip = export_verified(candidate, reference, args,
+                                                              expected_euler=expected_euler)
+            except ReconstructionError as exc:
+                if "seconds" in str(exc) or "self-check" in str(exc):
+                    raise
+                attempt["rejected"] = str(exc)
+                continue
+            report.update(method=method, quality=quality, topology_before_export=topology,
+                          self_interference=checked, topology=readback_topology, step_roundtrip=roundtrip)
+            return True
+    return False
 
 
 def run(args, report):
@@ -862,6 +938,17 @@ def run(args, report):
                 shape = candidate
                 report["method"] = "analytic_" + name
                 break
+    try_sections = shape is None
+    if report.get("method") == "analytic_box":
+        from section_fit import AXIS_COSINE
+
+        box_normals = np.array([face.normalAt().toTuple() for face in shape.Faces()])
+        # A permissive deviation budget can accept a box around real fillets.
+        # Offer the section fit first when the mesh has other face directions.
+        try_sections = np.any(np.max(abs(mesh.face_normals @ box_normals.T), axis=1) < AXIS_COSINE)
+    if try_sections and try_section_fit(mesh, args, report):
+        finish_run(args, report)
+        return
     if shape is None:
         shape, quality = fit_regions(mesh, args, report)
     report["quality"] = quality
@@ -877,6 +964,10 @@ def run(args, report):
     if not report["self_interference"]["passed"]:
         raise ReconstructionError("Reconstructed CAD has self interference; no STEP published.")
     report["topology"], report["step_roundtrip"] = export_verified(shape, mesh, args)
+    finish_run(args, report)
+
+
+def finish_run(args, report):
     report["status"] = "success"
     if args.preview:
         try:

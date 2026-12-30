@@ -39,16 +39,22 @@ replace known outputs.
    united when they form a single connected body. Disconnected shells and
    ambiguous nested shells cause a diagnostic failure. `cleaned.npz` contains
    the exterior used for qualification, and `report.json` records the cleanup.
-3. In automatic mode, try analytic primitives and curved Bézier patches. If
-   those candidates fail the quality or topology checks, simplify within
-   decreasing geometric budgets, reject crossing triangles, sew planar faces,
-   and merge adjacent coplanar faces. The accepted intermediate mesh is in
-   `coarse.npz` when this step uses mesh simplification.
-4. Compare the reconstructed surface to the cleanup reference in both
+3. Try analytic primitives, then inspect the unsimplified solid for sections
+   along global axes. Fit lines, circular arcs, and circles to section profiles
+   to recover planar and cylindrical faces. The section pass can also handle
+   circular tapers. It retries with tighter profile budgets if validation fails.
+   Near-axis line runs can be snapped to exact global alignment within the
+   fit budget. Planar mode uses straight profile segments.
+4. If a section fit is unsuitable, try curved Bézier patches when enabled. The
+   planar fallback simplifies within decreasing geometric budgets and tries
+   to snap supported near-axis faces to planes measured on the original mesh
+   before sewing. The accepted intermediate mesh is in `coarse.npz` when this
+   step uses mesh simplification.
+5. Compare the reconstructed surface to the cleanup reference in both
    directions. The default check includes all vertices and triangle centres
    plus deterministic area-weighted samples. Require the sampled maximum plus
    twice the nominal CAD tessellation deflection to fit within the tolerance.
-5. Verify CAD topology and self-interference. Reimport the STEP and repeat
+6. Verify CAD topology and self-interference. Reimport the STEP and repeat
    topology, self-interference, and bidirectional deviation checks using
    different interior samples. Publish `model.step` and `model.brep` after the
    checks pass. Optional `preview.png` shows the reference and exported STEP
